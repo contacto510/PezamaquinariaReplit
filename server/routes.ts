@@ -2,8 +2,9 @@ import express, { type Express, type Request, type Response, type NextFunction }
 import { createServer, type Server } from "http";
 import multer from "multer";
 import { Client as ObjectStorageClient } from "@replit/object-storage";
-import { storage, MissingQuotationSalespersonError } from "./storage";
-import { sendQuotationEmail } from "./email";
+import { storage, MissingQuotationSalespersonError, RecordInUseError, DuplicateFolioError } from "./storage";
+import { InvalidQuotationError } from "./quotation-totals";
+import { sendQuotationEmail, isEmailConfigured } from "./email";
 import { db } from "@db";
 import { reports, reportItems, reportPayments, clients, clientProjects, quotations, repairs as repairsTable } from "@shared/schema";
 import { eq, desc, and, or, sql, inArray } from "drizzle-orm";
@@ -39,6 +40,13 @@ import { InvalidLiquidationDate, parseLiquidationDay } from "./repair-liquidatio
 import { InvalidRepairReview } from "@shared/repair-review";
 import { registerWebRequestWebhook, registerPrivateWebRequests } from "./web-requests";
 import { WebRequestConversionError } from "./web-request-conversion";
+
+// Los importes los calcula el servidor; el navegador puede omitirlos.
+const quotationItemInputSchema = quotationItemInsertSchema.omit({ quotationId: true, subtotal: true })
+  .transform(item => ({ ...item, subtotal: "0" }));
+const quotationInputSchema = quotationInsertSchema.omit({
+  id: true, quotationNumber: true, subtotal: true, iva: true, total: true, createdAt: true, updatedAt: true,
+});
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
 
@@ -372,33 +380,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ message: "El vendedor es requerido" });
       }
       
-      // Obtenemos el número de cotización más reciente
-      const nextQuotationNumber = await storage.getNextQuotationNumber();
-      console.log(`POST /quotations - Usando número de cotización: ${nextQuotationNumber}`);
-      
-      // Sobreescribimos el número de cotización para asegurar que sea único
-      const quotationWithUpdatedNumber = {
-        ...quotation,
-        salesperson: seller.data,
-        quotationNumber: nextQuotationNumber
-      };
-      
-      // Validate quotation data
-      const validatedQuotation = quotationInsertSchema.parse(quotationWithUpdatedNumber);
-      
-      // Validate items data
-      const validatedItems = z.array(quotationItemInsertSchema.omit({ quotationId: true })).parse(items);
-      
-      // Create quotation with items
-      const newQuotation = await storage.createQuotation(validatedQuotation, validatedItems, webRequestId);
-      
-      // Registrar/actualizar el cliente a partir de la cotización
-      await storage.registerClientFromQuotation(newQuotation);
+      // Folio, importes y cliente se resuelven en una sola transacción
+      const validatedQuotation = quotationInputSchema.parse({ ...quotation, salesperson: seller.data });
+      const validatedItems = z.array(quotationItemInputSchema).parse(items);
+      const newQuotation = await storage.createQuotation(
+        { ...validatedQuotation, subtotal: "0", iva: "0", total: "0" }, validatedItems, webRequestId, true,
+      );
       
       console.log(`Cotización creada con éxito: #${newQuotation.quotationNumber}`);
       return res.status(201).json(newQuotation);
     } catch (error) {
       console.error("Error creating quotation:", error);
+      if (error instanceof InvalidQuotationError) return res.status(400).json({ message: error.message });
       if (error instanceof WebRequestConversionError) return res.status(409).json({ message: error.message });
       if (error instanceof z.ZodError) {
         return res.status(400).json({ errors: error.errors });
@@ -464,74 +457,27 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ message: "El vendedor es requerido" });
       }
       
-      // Aseguramos que el número de cotización no cambie en la actualización
-      const quotationWithOriginalNumber = {
-        ...quotation,
-        salesperson,
-        quotationNumber: originalQuotation.quotationNumber
-      };
-      
-      // Validate quotation data
-      const validatedQuotation = quotationInsertSchema.partial().parse(quotationWithOriginalNumber);
-      
+      // El folio y los importes no se toman del navegador
+      const validatedQuotation = quotationInputSchema.partial().parse({ ...quotation, salesperson });
+      const newItemSchema = quotationItemInsertSchema.omit({ id: true, quotationId: true, subtotal: true });
+      const validatedItems = items === undefined ? undefined : z.array(z.unknown()).parse(items).map((raw: any) => {
+        const itemId = raw?.id ? z.number().int().positive().parse(raw.id) : undefined;
+        return itemId === undefined
+          ? newItemSchema.parse(raw)
+          : { ...newItemSchema.partial().parse(raw), id: itemId };
+      });
+
       console.log(`Actualizando cotización #${originalQuotation.quotationNumber} (ID: ${id})`);
-      
-      // Update quotation basic info
-      const updatedQuotation = await storage.updateQuotation(id, validatedQuotation);
-      
+
+      // Cabecera, conceptos y estadísticas: se guarda todo o nada
+      const updatedQuotation = await storage.updateQuotation(id, validatedQuotation, validatedItems);
       if (!updatedQuotation) {
         return res.status(404).json({ message: "Cotización no encontrada" });
       }
-      
-      // Handle items updates
-      if (items && Array.isArray(items)) {
-        // 1. Delete existing items that are not in the new list
-        const existingItems = await storage.getQuotationItems(id);
-        const newItemIds = items.filter(item => item.id).map(item => item.id);
-        
-        // Delete items that are not in the new list
-        for (const existingItem of existingItems) {
-          if (!newItemIds.includes(existingItem.id)) {
-            await storage.deleteQuotationItem(existingItem.id);
-          }
-        }
-        
-        // 2. Update or create items
-        for (const item of items) {
-          if (item.id) {
-            // Update existing item
-            const validatedItem = quotationItemInsertSchema.omit({ quotationId: true }).partial().parse(item);
-            await storage.updateQuotationItem(item.id, validatedItem);
-          } else {
-            // Create new item
-            const validatedItem = quotationItemInsertSchema.omit({ quotationId: true }).parse(item);
-            await storage.addQuotationItem(id, validatedItem);
-          }
-        }
-      }
-      
-      // Get updated quotation with items
-      const updatedItems = await storage.getQuotationItems(id);
-      
-      // Obtener la cotización completa actualizada
-      const fullUpdatedQuotation = {
-        ...updatedQuotation,
-        items: updatedItems
-      };
-      
-      // Actualizar los datos del cliente relacionado
-      if (updatedQuotation.clientId) {
-        await storage.syncClientData(updatedQuotation.clientId);
-      }
-      
-      // Si la cotización tiene un proyecto, actualizar sus datos también
-      if (updatedQuotation.projectId) {
-        await storage.syncProjectData(updatedQuotation.projectId);
-      }
-      
-      return res.json(fullUpdatedQuotation);
+      return res.json(updatedQuotation);
     } catch (error) {
       console.error("Error updating quotation:", error);
+      if (error instanceof InvalidQuotationError) return res.status(400).json({ message: error.message });
       if (error instanceof z.ZodError) {
         return res.status(400).json({ errors: error.errors });
       }
@@ -591,14 +537,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const itemData = req.body;
       
       // Validate item data
-      const validatedItem = quotationItemInsertSchema.omit({ quotationId: true }).parse(itemData);
+      const validatedItem = quotationItemInputSchema.parse(itemData);
       
       // Add item to quotation
       const newItem = await storage.addQuotationItem(quotationId, validatedItem);
+      if (!newItem) {
+        return res.status(404).json({ message: "Cotización no encontrada" });
+      }
       
       return res.status(201).json(newItem);
     } catch (error) {
       console.error("Error adding quotation item:", error);
+      if (error instanceof InvalidQuotationError) return res.status(400).json({ message: error.message });
       if (error instanceof z.ZodError) {
         return res.status(400).json({ errors: error.errors });
       }
@@ -626,20 +576,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(404).json({ message: "Artículo no encontrado" });
       }
       
-      // Actualizar cotización, cliente y proyecto relacionados
-      if (updatedItem.quotationId) {
-        const quotation = await storage.getQuotationById(updatedItem.quotationId);
-        if (quotation && quotation.clientId) {
-          await storage.syncClientData(quotation.clientId);
-        }
-        if (quotation && quotation.projectId) {
-          await storage.syncProjectData(quotation.projectId);
-        }
-      }
-      
       return res.json(updatedItem);
     } catch (error) {
       console.error("Error updating quotation item:", error);
+      if (error instanceof InvalidQuotationError) return res.status(400).json({ message: error.message });
       if (error instanceof z.ZodError) {
         return res.status(400).json({ errors: error.errors });
       }
@@ -655,33 +595,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ message: "ID de artículo inválido" });
       }
 
-      // Obtener el artículo antes de eliminarlo para saber a qué cotización pertenece
-      const item = await storage.getQuotationItems(0).then(items => items.find(i => i.id === id));
-      if (!item) {
+      const success = await storage.deleteQuotationItem(id);
+      if (!success) {
         return res.status(404).json({ message: "Artículo no encontrado" });
       }
-      
-      // Guardar el ID de la cotización
-      const quotationId = item.quotationId;
-      
-      // Eliminar el artículo
-      const success = await storage.deleteQuotationItem(id);
-      
-      if (!success) {
-        return res.status(404).json({ message: "Error al eliminar el artículo" });
-      }
-      
-      // Actualizar cotización, cliente y proyecto relacionados
-      if (quotationId) {
-        const quotation = await storage.getQuotationById(quotationId);
-        if (quotation && quotation.clientId) {
-          await storage.syncClientData(quotation.clientId);
-        }
-        if (quotation && quotation.projectId) {
-          await storage.syncProjectData(quotation.projectId);
-        }
-      }
-      
+
       return res.json({ success: true });
     } catch (error) {
       console.error("Error deleting quotation item:", error);
@@ -707,6 +625,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // POST - Enviar cotización por email
   app.post(`${apiPrefix}/quotations/:quotationNumber/send-email`, async (req, res) => {
+    if (!isEmailConfigured()) {
+      return res.status(503).json({ message: "El envío de cotizaciones por correo aún no está activado" });
+    }
     try {
       const quotationNumber = Number(req.params.quotationNumber);
       const { email, pdfContent } = req.body;
@@ -1138,6 +1059,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       
       return res.json({ success: true });
     } catch (error) {
+      if (error instanceof RecordInUseError) return res.status(409).json({ message: error.message });
       console.error("Error eliminando cliente:", error);
       return res.status(500).json({ message: "Error eliminando el cliente" });
     }
@@ -1282,6 +1204,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       
       return res.json({ success: true });
     } catch (error) {
+      if (error instanceof RecordInUseError) return res.status(409).json({ message: error.message });
       console.error("Error eliminando proyecto:", error);
       return res.status(500).json({ message: "Error eliminando el proyecto" });
     }
@@ -1766,12 +1689,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const items = await storage.getRepairItems(id);
       
-      // Get next repair number
-      const nextRepairNumber = await storage.getNextRepairNumber();
-      
       // Create duplicated repair data
-      const duplicatedRepairData: RepairInsert = {
-        repairNumber: nextRepairNumber,
+      const duplicatedRepairData: Omit<RepairInsert, "repairNumber"> = {
         clientId: originalRepair.clientId,
         equipment: originalRepair.equipment,
         serialNumber: originalRepair.serialNumber,
@@ -1835,8 +1754,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const rawEmail = parsedForm.clientEmail.trim();
       const clientEmail = rawEmail === "" || rawEmail.toUpperCase() === "N/A" ? null : rawEmail;
 
-      const repairData: RepairInsert = {
-        repairNumber: formData.repairNumber || await storage.getNextRepairNumber(),
+      // Un folio escrito a mano se respeta; el sugerido se asigna al guardar,
+      // porque otra persona pudo ocuparlo mientras se llenaba el formulario.
+      const manualFolio = formData.automaticFolio === true
+        ? undefined
+        : z.string().trim().max(50).optional().parse(formData.repairNumber ?? undefined) || undefined;
+
+      const repairData: Omit<RepairInsert, "repairNumber"> & { repairNumber?: string } = {
+        repairNumber: manualFolio,
         repairOrder: parsedForm.repairOrder || null,
         clientEmail: clientEmail || "N/A",
         equipment: parsedForm.equipment,
@@ -1882,6 +1807,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.status(201).json(newRepair);
     } catch (error) {
       console.error("Error al crear reparación:", error);
+      if (error instanceof DuplicateFolioError) return res.status(409).json({ message: error.message });
       if (error instanceof WebRequestConversionError) return res.status(409).json({ message: error.message });
       if (error instanceof InvalidRepairReview) return res.status(400).json({ message: error.message });
       if (error instanceof z.ZodError) {
@@ -2485,9 +2411,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
         .filter((dias: string, index: number, array: string[]) => array.indexOf(dias) === index) // eliminar duplicados
         .join(", ");
       
-      // Obtener el siguiente número de reporte
-      const reportNumber = await storage.getNextReportNumber();
-      
       const newItems = normalizedItems.map((item: any) => ({
         numero: item.numero,
         concepto: item.concepto,
@@ -2504,7 +2427,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       // Crear cabecera e items en una sola transacción
       const newReport = await storage.createReport({
-        reportNumber,
         folioReporte: reportData.folioReporte,
         clientId: reportData.clientId,
         clientName: reportData.clientName,
@@ -2729,8 +2651,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(404).json({ message: "Proyecto del reporte original no encontrado" });
       }
 
-      // Obtener el siguiente número de reporte
-      const newReportNumber = await storage.getNextReportNumber();
       // Usar el folio original con " COPIA" al final para que el usuario pueda modificarlo
       const newFolioNumber = `${originalReport.folioReporte} COPIA`;
       
@@ -2748,7 +2668,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       // Crear cabecera e items duplicados en una sola transacción
       const duplicatedReport = await storage.createReport({
-        reportNumber: newReportNumber,
         folioReporte: newFolioNumber,
         clientId: originalReport.clientId,
         clientName: originalReport.clientName,

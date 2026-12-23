@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useToast } from "@/hooks/use-toast";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { apiRequest } from "@/lib/queryClient";
+import { apiRequest, apiErrorMessage } from "@/lib/queryClient";
 import { useLocation } from "wouter";
 import QuotationForm from "@/components/QuotationForm";
 import WebRequestSource, { webRequestIdFromUrl } from "@/components/WebRequestSource";
@@ -311,7 +311,7 @@ export default function Quotation() {
     onError: (error) => {
       toast({
         title: `Error al ${isEditMode ? 'actualizar' : 'guardar'}`,
-        description: error instanceof Error ? error.message : `Ocurrió un error al ${isEditMode ? 'actualizar' : 'guardar'} la cotización`,
+        description: apiErrorMessage(error, `Ocurrió un error al ${isEditMode ? 'actualizar' : 'guardar'} la cotización`),
         variant: "destructive"
       });
     }

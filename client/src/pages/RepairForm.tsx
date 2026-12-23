@@ -8,7 +8,7 @@ import { format } from "date-fns";
 import { es } from "date-fns/locale";
 
 import { RepairFormData, repairFormSchema, RepairItemData, Concept, Client } from "@shared/schema";
-import { apiRequest } from "@/lib/queryClient";
+import { apiRequest, apiErrorMessage } from "@/lib/queryClient";
 import { calculateRepairReviewTotals } from "@shared/repair-review";
 import { normalizeRepairStatus } from "@shared/repair-status";
 import { formatCurrency } from "@/lib/utils";
@@ -233,7 +233,7 @@ export default function RepairForm() {
     onError: (error: any) => {
       toast({
         title: "Error",
-        description: `Hubo un problema al ${isEditMode ? 'actualizar' : 'crear'} la reparación: ${error.message}`,
+        description: `Hubo un problema al ${isEditMode ? 'actualizar' : 'crear'} la reparación: ${apiErrorMessage(error, "intenta de nuevo")}`,
         variant: "destructive",
       });
     },
@@ -541,6 +541,8 @@ export default function RepairForm() {
       reviewAmount: Number(normalizedReviewAmount).toFixed(2),
       reviewOnly: !!data.reviewOnly,
       repairNumber: customFolio, // Usar el folio personalizado/editado
+      // Si no se editó el sugerido, el servidor asigna el siguiente libre al guardar
+      automaticFolio: !isEditMode && customFolio === repairNumber,
       image1: images[1] || null,
       image2: images[2] || null,
       image3: images[3] || null,

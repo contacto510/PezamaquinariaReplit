@@ -32,7 +32,56 @@ import {
 import { eq, and, desc, like, ilike, or, sql, isNotNull, inArray } from "drizzle-orm";
 import { resolveLiquidatedAt } from "./repair-liquidation";
 import { lockWebRequest, finishWebRequest } from "./web-request-conversion";
+import { calculateQuotationTotals, InvalidQuotationError, normalizeQuotationLine } from "./quotation-totals";
 import { calculateRepairReviewTotals, resolveRepairReview } from "@shared/repair-review";
+
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+// Permite reutilizar una operación dentro de una transacción ya abierta.
+type TransactionStarter = Pick<typeof db, "transaction">;
+
+// El registro no se puede borrar porque aún tiene información ligada.
+export class RecordInUseError extends Error {}
+export class DuplicateFolioError extends Error {}
+
+function describeCounts(counts: [number, string, string][]): string {
+  return counts.filter(([count]) => count > 0)
+    .map(([count, one, many]) => `${count} ${count === 1 ? one : many}`).join(", ");
+}
+
+// Los folios se asignan con la tabla bloqueada contra otras altas, dentro de la
+// misma transacción que guarda el registro. Dos altas simultáneas no pueden
+// leer el mismo máximo; las consultas normales no se bloquean.
+async function allocateQuotationNumber(tx: Transaction): Promise<number> {
+  await tx.execute(sql`LOCK TABLE quotations IN SHARE ROW EXCLUSIVE MODE`);
+  const [row] = await tx.select({
+    next: sql<number>`COALESCE(MAX(${quotations.quotationNumber}), 1000) + 1`,
+  }).from(quotations);
+  return Number(row.next);
+}
+
+async function allocateRepairNumber(tx: Transaction, requested?: string): Promise<string> {
+  await tx.execute(sql`LOCK TABLE repairs IN SHARE ROW EXCLUSIVE MODE`);
+  if (requested) {
+    const taken = await tx.query.repairs.findFirst({
+      where: eq(repairs.repairNumber, requested), columns: { id: true },
+    });
+    if (taken) throw new DuplicateFolioError(`Ya existe una reparación con el folio ${requested}. Usa otro folio.`);
+    return requested;
+  }
+  const result = await tx.execute(
+    sql`SELECT COALESCE(MAX((SPLIT_PART(repair_number, '-', 2))::int), 0) AS max_num FROM repairs WHERE SPLIT_PART(repair_number, '-', 2) ~ '^[0-9]+$'`
+  );
+  const next = Number((result.rows?.[0] as any)?.max_num ?? 0) + 1;
+  return `R-${next.toString().padStart(2, "0")}`;
+}
+
+async function allocateReportNumber(tx: Transaction): Promise<string> {
+  await tx.execute(sql`LOCK TABLE reports IN SHARE ROW EXCLUSIVE MODE`);
+  const result = await tx.execute(
+    sql`SELECT COALESCE(MAX(SUBSTRING(report_number FROM 5)::int), 1000) AS max_num FROM reports WHERE report_number ~ '^REP-[0-9]+$'`
+  );
+  return `REP-${Number((result.rows?.[0] as any)?.max_num ?? 1000) + 1}`;
+}
 
 export class MissingQuotationSalespersonError extends Error {
   constructor() {
@@ -118,26 +167,33 @@ export const storage = {
     return result || null;
   },
 
-  // Create a new quotation with items
-  async createQuotation(quotationData: QuotationInsert, items: Omit<QuotationItemInsert, "quotationId">[], webRequestId?: number): Promise<Quotation> {
-    // Begin transaction
+  // Create a new quotation with items. El folio, los importes y el registro del
+  // cliente forman parte de la misma transacción: se guarda todo o nada.
+  async createQuotation(
+    quotationData: Omit<QuotationInsert, "quotationNumber"> & { quotationNumber?: number },
+    items: Omit<QuotationItemInsert, "quotationId">[],
+    webRequestId?: number,
+    registerClient = false,
+  ): Promise<Quotation> {
+    const itemValues = items.map(item => ({ ...item, ...normalizeQuotationLine(item.quantity, item.unitPrice) }));
+    const totals = calculateQuotationTotals(itemValues, quotationData.includeIVA ?? true);
     return db.transaction(async (tx) => {
       await lockWebRequest(tx, webRequestId, "cotizacion_renta");
-      // Insert quotation
-      const [insertedQuotation] = await tx.insert(quotations)
-        .values(quotationData)
+      const quotationNumber = quotationData.quotationNumber ?? await allocateQuotationNumber(tx);
+      let [insertedQuotation] = await tx.insert(quotations)
+        .values({ ...quotationData, ...totals, quotationNumber })
         .returning();
 
-      // Insert quotation items
-      if (items.length > 0) {
+      if (itemValues.length > 0) {
         await tx.insert(quotationItems).values(
-          items.map(item => ({
-            ...item,
-            quotationId: insertedQuotation.id
-          }))
+          itemValues.map(({ id: _id, ...item }) => ({ ...item, quotationId: insertedQuotation.id }))
         );
       }
 
+      if (registerClient) {
+        const client = await this.registerClientFromQuotation(insertedQuotation, tx);
+        insertedQuotation = { ...insertedQuotation, clientId: client.id };
+      }
       await finishWebRequest(tx, webRequestId, insertedQuotation.id, `COT-${insertedQuotation.quotationNumber}`);
       return insertedQuotation;
     });
@@ -157,11 +213,9 @@ export const storage = {
       // Existing seller always wins; older quotations without one require an override.
       const salesperson = original.salesperson?.trim() || salespersonOverride?.trim();
       if (!salesperson) throw new MissingQuotationSalespersonError();
-      const [number] = await tx.select({
-        next: sql<number>`COALESCE(MAX(${quotations.quotationNumber}), 1000) + 1`,
-      }).from(quotations);
+      const quotationNumber = await allocateQuotationNumber(tx);
       const [copy] = await tx.insert(quotations).values({
-        quotationNumber: Number(number.next),
+        quotationNumber,
         clientId: original.clientId,
         projectId: original.projectId,
         clientName: original.clientName,
@@ -209,14 +263,74 @@ export const storage = {
     });
   },
 
-  // Update an existing quotation
-  async updateQuotation(id: number, quotationData: Partial<QuotationInsert>): Promise<Quotation | null> {
-    const [updatedQuotation] = await db.update(quotations)
-      .set({ ...quotationData, updatedAt: new Date() })
-      .where(eq(quotations.id, id))
-      .returning();
-    
-    return updatedQuotation || null;
+  // Actualiza cabecera y conceptos como una sola operación. Sin `items` se
+  // conservan los conceptos guardados.
+  async updateQuotation(
+    id: number,
+    quotationData: Partial<QuotationInsert>,
+    items?: (Partial<Omit<QuotationItemInsert, "quotationId">> & { id?: number })[],
+  ): Promise<(Quotation & { items: QuotationItem[] }) | null> {
+    return db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM quotations WHERE id = ${id} FOR UPDATE`);
+      const existing = await tx.query.quotations.findFirst({
+        where: eq(quotations.id, id),
+        with: { items: true },
+      });
+      if (!existing) return null;
+
+      // Identidad e importes no son editables desde el navegador.
+      const { id: _id, quotationNumber: _number, createdAt: _created,
+        subtotal: _subtotal, iva: _iva, total: _total, ...changes } = quotationData;
+      const includeIVA = changes.includeIVA ?? existing.includeIVA;
+
+      if (items) {
+        const savedItems = new Map(existing.items.map(item => [item.id, item]));
+        const keptIds = new Set<number>();
+        for (const item of items) {
+          if (item.id === undefined) continue;
+          if (!savedItems.has(item.id) || keptIds.has(item.id)) {
+            throw new InvalidQuotationError("Los conceptos de la cotización cambiaron. Vuelve a abrirla antes de guardar.");
+          }
+          keptIds.add(item.id);
+        }
+        const removedIds = existing.items.filter(item => !keptIds.has(item.id)).map(item => item.id);
+        if (removedIds.length > 0) {
+          await tx.delete(quotationItems).where(inArray(quotationItems.id, removedIds));
+        }
+        for (const { id: itemId, ...item } of items) {
+          if (itemId !== undefined) {
+            const merged = { ...savedItems.get(itemId)!, ...item };
+            await tx.update(quotationItems)
+              .set({ ...item, ...normalizeQuotationLine(merged.quantity, merged.unitPrice) })
+              .where(eq(quotationItems.id, itemId));
+          } else {
+            await tx.insert(quotationItems).values({
+              concept: item.concept!,
+              unit: item.unit!,
+              ...normalizeQuotationLine(item.quantity, item.unitPrice),
+              quotationId: id,
+            });
+          }
+        }
+      }
+
+      const savedLines = await tx.query.quotationItems.findMany({
+        where: eq(quotationItems.quotationId, id),
+        orderBy: quotationItems.id,
+      });
+      // Una edición que no toca importes conserva los históricos tal cual.
+      const totals = items || includeIVA !== existing.includeIVA
+        ? calculateQuotationTotals(savedLines, includeIVA)
+        : {};
+      const [updated] = await tx.update(quotations)
+        .set({ ...changes, ...totals, updatedAt: new Date() })
+        .where(eq(quotations.id, id))
+        .returning();
+
+      if (updated.clientId) await this.syncClientData(updated.clientId, tx);
+      if (updated.projectId) await this.syncProjectData(updated.projectId, tx);
+      return { ...updated, items: savedLines };
+    });
   },
 
   // Delete a quotation and its items
@@ -228,32 +342,65 @@ export const storage = {
     return !!deletedQuotation;
   },
 
+  // Recalcula los importes de la cotización a partir de sus conceptos.
+  async refreshQuotationTotals(tx: Transaction, quotationId: number): Promise<void> {
+    const quotation = await tx.query.quotations.findFirst({
+      where: eq(quotations.id, quotationId),
+      with: { items: true },
+    });
+    if (!quotation) return;
+    await tx.update(quotations)
+      .set({ ...calculateQuotationTotals(quotation.items, quotation.includeIVA), updatedAt: new Date() })
+      .where(eq(quotations.id, quotationId));
+    if (quotation.clientId) await this.syncClientData(quotation.clientId, tx);
+    if (quotation.projectId) await this.syncProjectData(quotation.projectId, tx);
+  },
+
   // Add an item to a quotation
-  async addQuotationItem(quotationId: number, itemData: Omit<QuotationItemInsert, "quotationId">): Promise<QuotationItem> {
-    const [insertedItem] = await db.insert(quotationItems)
-      .values({ ...itemData, quotationId })
-      .returning();
-    
-    return insertedItem;
+  async addQuotationItem(quotationId: number, itemData: Omit<QuotationItemInsert, "quotationId">): Promise<QuotationItem | null> {
+    return db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM quotations WHERE id = ${quotationId} FOR UPDATE`);
+      const quotation = await tx.query.quotations.findFirst({
+        where: eq(quotations.id, quotationId), columns: { id: true },
+      });
+      if (!quotation) return null;
+      const { id: _id, ...item } = itemData;
+      const [insertedItem] = await tx.insert(quotationItems)
+        .values({ ...item, ...normalizeQuotationLine(item.quantity, item.unitPrice), quotationId })
+        .returning();
+      await this.refreshQuotationTotals(tx, quotationId);
+      return insertedItem;
+    });
   },
 
   // Update a quotation item
   async updateQuotationItem(id: number, itemData: Partial<Omit<QuotationItemInsert, "quotationId">>): Promise<QuotationItem | null> {
-    const [updatedItem] = await db.update(quotationItems)
-      .set(itemData)
-      .where(eq(quotationItems.id, id))
-      .returning();
-    
-    return updatedItem || null;
+    return db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM quotations WHERE id = (SELECT quotation_id FROM quotation_items WHERE id = ${id}) FOR UPDATE`);
+      const existing = await tx.query.quotationItems.findFirst({ where: eq(quotationItems.id, id) });
+      if (!existing) return null;
+      const { id: _id, ...item } = itemData;
+      const merged = { ...existing, ...item };
+      const [updatedItem] = await tx.update(quotationItems)
+        .set({ ...item, ...normalizeQuotationLine(merged.quantity, merged.unitPrice) })
+        .where(eq(quotationItems.id, id))
+        .returning();
+      await this.refreshQuotationTotals(tx, existing.quotationId);
+      return updatedItem;
+    });
   },
 
   // Delete a quotation item
   async deleteQuotationItem(id: number): Promise<boolean> {
-    const [deletedItem] = await db.delete(quotationItems)
-      .where(eq(quotationItems.id, id))
-      .returning();
-    
-    return !!deletedItem;
+    return db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM quotations WHERE id = (SELECT quotation_id FROM quotation_items WHERE id = ${id}) FOR UPDATE`);
+      const [deletedItem] = await tx.delete(quotationItems)
+        .where(eq(quotationItems.id, id))
+        .returning();
+      if (!deletedItem) return false;
+      await this.refreshQuotationTotals(tx, deletedItem.quotationId);
+      return true;
+    });
   },
 
   // Get items for a quotation
@@ -362,13 +509,28 @@ export const storage = {
     return updatedClient || null;
   },
 
-  // Eliminar un cliente
+  // Eliminar un cliente. Nunca arrastra documentos ni pagos: la base borraría
+  // en cascada sus reportes y abonos, así que se exige que no tenga ninguno.
   async deleteClient(id: number): Promise<boolean> {
-    const [deletedClient] = await db.delete(clients)
-      .where(eq(clients.id, id))
-      .returning();
-    
-    return !!deletedClient;
+    return db.transaction(async (tx) => {
+      // El bloqueo impide que se liguen documentos nuevos mientras se revisa.
+      const locked = await tx.execute(sql`SELECT id FROM clients WHERE id = ${id} FOR UPDATE`);
+      if (!locked.rows.length) return false;
+      const count = { value: sql<number>`COUNT(*)::int` };
+      const [reportCount] = await tx.select(count).from(reports).where(eq(reports.clientId, id));
+      const [quotationCount] = await tx.select(count).from(quotations).where(eq(quotations.clientId, id));
+      const [repairCount] = await tx.select(count).from(repairs).where(eq(repairs.clientId, id));
+      const linked = describeCounts([
+        [reportCount.value, "reporte", "reportes"],
+        [quotationCount.value, "cotización", "cotizaciones"],
+        [repairCount.value, "reparación", "reparaciones"],
+      ]);
+      if (linked) {
+        throw new RecordInUseError(`No se puede eliminar el cliente porque tiene información ligada: ${linked}.`);
+      }
+      await tx.delete(clients).where(eq(clients.id, id));
+      return true;
+    });
   },
 
   // ================ Funciones para manejo de proyectos de clientes ================
@@ -472,12 +634,26 @@ export const storage = {
   // Eliminar un proyecto
   async deleteClientProject(id: number): Promise<boolean> {
     return db.transaction(async (tx) => {
+      // El bloqueo impide que se liguen reportes nuevos mientras se revisa.
+      await tx.execute(sql`SELECT id FROM client_projects WHERE id = ${id} FOR UPDATE`);
       // Primero obtener el proyecto para saber a qué cliente pertenece
       const project = await tx.query.clientProjects.findFirst({
         where: eq(clientProjects.id, id),
       });
       
       if (!project) return false;
+
+      // La base borraría en cascada los reportes del proyecto y sus abonos.
+      const count = { value: sql<number>`COUNT(*)::int` };
+      const [reportCount] = await tx.select(count).from(reports).where(eq(reports.projectId, id));
+      const [quotationCount] = await tx.select(count).from(quotations).where(eq(quotations.projectId, id));
+      const linked = describeCounts([
+        [reportCount.value, "reporte", "reportes"],
+        [quotationCount.value, "cotización", "cotizaciones"],
+      ]);
+      if (linked) {
+        throw new RecordInUseError(`No se puede eliminar el proyecto porque tiene información ligada: ${linked}.`);
+      }
       
       // Eliminar el proyecto
       const [deletedProject] = await tx.delete(clientProjects)
@@ -501,8 +677,8 @@ export const storage = {
   },
 
   // Sincronizar los datos del cliente con sus cotizaciones y proyectos
-  async syncClientData(clientId: number): Promise<Client | null> {
-    return db.transaction(async (tx) => {
+  async syncClientData(clientId: number, executor: TransactionStarter = db): Promise<Client | null> {
+    return executor.transaction(async (tx) => {
       // Calcular el total de cotizaciones
       const quotationsCountResult = await tx
         .select({ count: sql`COUNT(*)::int` })
@@ -534,8 +710,8 @@ export const storage = {
   },
   
   // Sincronizar los datos de un proyecto con sus cotizaciones
-  async syncProjectData(projectId: number): Promise<ClientProject | null> {
-    return db.transaction(async (tx) => {
+  async syncProjectData(projectId: number, executor: TransactionStarter = db): Promise<ClientProject | null> {
+    return executor.transaction(async (tx) => {
       // Calcular el total de cotizaciones
       const quotationsCountResult = await tx
         .select({ count: sql`COUNT(*)::int` })
@@ -567,8 +743,8 @@ export const storage = {
   },
 
   // Función para intentar registrar/asociar un cliente a partir de una cotización
-  async registerClientFromQuotation(quotation: Quotation): Promise<Client> {
-    return db.transaction(async (tx) => {
+  async registerClientFromQuotation(quotation: Quotation, executor: TransactionStarter = db): Promise<Client> {
+    return executor.transaction(async (tx) => {
       let client: Client | undefined = undefined;
       
       // 1. Si la cotización ya trae el ID del cliente (creada desde su ficha), usarlo directamente
@@ -933,7 +1109,7 @@ export const storage = {
 
   // Create repair
   async createRepair(
-    repairData: RepairInsert,
+    repairData: Omit<RepairInsert, "repairNumber"> & { repairNumber?: string },
     items: Omit<RepairItemInsert, "repairId">[],
     clientIdentity?: { name: string; email: string | null },
     webRequestId?: number
@@ -987,8 +1163,10 @@ export const storage = {
         const totals = calculateRepairReviewTotals(subtotalCents / 100, review.reviewAmount, review.reviewOnly, repairData.includeIVA ?? true);
 
         // Insertamos la reparación
+        const repairNumber = await allocateRepairNumber(tx, repairData.repairNumber);
         const [newRepair] = await tx.insert(repairs).values({
           ...repairData,
+          repairNumber,
           ...review,
           ...totals,
           liquidatedAt: resolveLiquidatedAt(null, null, repairData.paymentStatus ?? "No Pagada"),
@@ -1504,12 +1682,14 @@ export const storage = {
 
   // Crear un nuevo reporte
   async createReport(
-    reportData: Omit<ReportInsert, 'id' | 'createdAt' | 'updatedAt'>,
+    reportData: Omit<ReportInsert, 'id' | 'reportNumber' | 'createdAt' | 'updatedAt'>,
     items: Omit<ReportItemInsert, 'id' | 'createdAt' | 'reportId'>[] = []
   ): Promise<Report> {
     return db.transaction(async (tx) => {
+      const reportNumber = await allocateReportNumber(tx);
       const [newReport] = await tx.insert(reports).values({
         ...reportData,
+        reportNumber,
         createdAt: new Date(),
         updatedAt: new Date()
       }).returning();

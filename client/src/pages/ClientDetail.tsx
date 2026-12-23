@@ -23,7 +23,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { formatCurrency, savePDFMobile } from "@/lib/utils";
-import { apiRequest, getQueryFn } from "@/lib/queryClient";
+import { apiRequest, apiErrorMessage, getQueryFn } from "@/lib/queryClient";
 import { Client, ClientProject, Quotation, Report, clientSchema, ReportPayment, reportPaymentInsertSchema } from "@shared/schema";
 import { 
   ArrowLeft, 
@@ -316,7 +316,7 @@ export default function ClientDetail() {
     onError: (error: any) => {
       toast({
         title: "Error",
-        description: error.message || "No se pudo eliminar el proyecto.",
+        description: apiErrorMessage(error, "No se pudo eliminar el proyecto."),
         variant: "destructive",
       });
     },
@@ -367,7 +367,7 @@ export default function ClientDetail() {
     onError: (error) => {
       toast({
         title: "Error",
-        description: "No se pudo eliminar el cliente: " + (error.message || "Error desconocido"),
+        description: apiErrorMessage(error, "No se pudo eliminar el cliente."),
         variant: "destructive",
       });
     },
@@ -2322,7 +2322,8 @@ export default function ClientDetail() {
             <DialogTitle>¿Estás seguro?</DialogTitle>
             <DialogDescription>
               Esta acción no se puede deshacer. Esto eliminará permanentemente el cliente 
-              <span className="font-semibold"> {client.name}</span> y toda su información asociada.
+              <span className="font-semibold"> {client.name}</span> y sus proyectos vacíos.
+              Si tiene reportes, cotizaciones o reparaciones, no se eliminará.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -2381,7 +2382,8 @@ export default function ClientDetail() {
             <DialogTitle>¿Eliminar Proyecto?</DialogTitle>
             <DialogDescription>
               Esta acción no se puede deshacer. Se eliminará permanentemente el proyecto 
-              <span className="font-semibold"> {projectToDelete?.name}</span> y toda su información asociada.
+              <span className="font-semibold"> {projectToDelete?.name}</span>.
+              Si tiene reportes o cotizaciones ligadas, no se eliminará.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

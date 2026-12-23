@@ -27,6 +27,19 @@ async function throwIfResNotOk(res: Response) {
   }
 }
 
+// apiRequest lanza "409: {json}"; aquí se obtiene solo el mensaje para mostrarlo.
+export function apiErrorMessage(error: unknown, fallback: string): string {
+  const text = error instanceof Error ? error.message : "";
+  const body = text.match(/^\d{3}: ([\s\S]*)$/)?.[1];
+  if (body === undefined) return text || fallback;
+  try {
+    const message = JSON.parse(body)?.message;
+    return typeof message === "string" && message ? message : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export async function apiRequest(
   endpoint: string,
   options?: {

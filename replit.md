@@ -95,7 +95,7 @@ The system uses PostgreSQL with the following main entities:
 
 ### Email Service Integration
 - **Provider**: Zoho Mail SMTP
-- **Configuration**: SMTP authentication with company email (contacto@pezamaquinaria.com.mx)
+- **Configuration**: `SMTP_USER` and `SMTP_PASSWORD` secrets. Sending is disabled while either is missing
 - **Features**: HTML email support with PDF attachments
 
 ### Database Service
@@ -125,10 +125,10 @@ The system uses PostgreSQL with the following main entities:
 ### Environment Configuration
 - **DATABASE_URL**: PostgreSQL connection string (required)
 - **NODE_ENV**: production/development flag
-- **Email Credentials**: Embedded in server configuration
+- **Email Credentials**: `SMTP_USER` / `SMTP_PASSWORD` secrets, never in the code
 
 ### Database Management
-- **Migrations**: Drizzle Kit for schema migrations
+- **Migrations**: Every change to `shared/schema.ts` needs a new numbered, repeatable `.sql` file in `db/migrations`, applied with `npm run db:migrate`. Never use `drizzle-kit push --force`: it can drop columns with data. `npm run db:push` is only for creating an empty database
 - **Schema Location**: `shared/schema.ts` for type sharing
 - **Seeding**: Sample data seeding via `db/seed.ts`
 

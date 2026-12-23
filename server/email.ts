@@ -1,18 +1,21 @@
 import nodemailer from 'nodemailer';
 import { storage } from './storage';
 
-// Configuración del transportador SMTP de Zoho
+// El envío queda apagado mientras no existan ambas variables de entorno.
+// Las credenciales nunca se escriben en el código.
+export function isEmailConfigured(): boolean {
+  return !!process.env.SMTP_USER && !!process.env.SMTP_PASSWORD;
+}
+
 const createTransporter = () => {
   return nodemailer.createTransport({
     host: 'smtp.zoho.com',
     port: 587,
-    secure: false, // true para puerto 465, false para otros puertos
+    secure: false, // STARTTLS en el puerto 587
+    requireTLS: true,
     auth: {
-      user: 'contacto@pezamaquinaria.com.mx',
-      pass: 'Pezamaquinaria123'
-    },
-    tls: {
-      rejectUnauthorized: false
+      user: process.env.SMTP_USER,
+      pass: process.env.SMTP_PASSWORD
     }
   });
 };
@@ -30,11 +33,15 @@ export interface EmailOptions {
 }
 
 export async function sendEmail(options: EmailOptions): Promise<boolean> {
+  if (!isEmailConfigured()) {
+    console.error('Envío de correo apagado: faltan SMTP_USER o SMTP_PASSWORD');
+    return false;
+  }
   try {
     const transporter = createTransporter();
     
     const mailOptions = {
-      from: '"Péza Maquinaria" <contacto@pezamaquinaria.com.mx>',
+      from: `"Péza Maquinaria" <${process.env.SMTP_USER}>`,
       to: options.to,
       subject: options.subject,
       text: options.text,
