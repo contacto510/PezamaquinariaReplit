@@ -1,0 +1,24 @@
+# Ambiente de PRUEBA en Render. No usar la base ni las claves reales.
+# Guía: docs/probar-en-render.md
+services:
+  - type: web
+    name: peza-pruebas
+    runtime: node
+    plan: free
+    region: oregon
+    branch: arreglos-urgentes
+    # db:init solo crea tablas cuando la base está vacía.
+    buildCommand: npm ci --include=dev && npm run db:init && npm run build
+    startCommand: npm run start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TZ
+        value: America/Mexico_City
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
